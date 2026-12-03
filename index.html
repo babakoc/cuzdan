@@ -821,7 +821,9 @@ function derive() {
     else if (t.type === 'transfer') { add(m, t.accountId, -t.amount); add(m, t.toAccountId, t.amount); }
   }
   const byMonth = new Map();
-  for (const t of S.txs) { const k = periodKey(t.date); if (!byMonth.has(k)) byMonth.set(k, []); byMonth.get(k).push(t); }
+  // a card's transactions count in the period of the statement they're billed on (cut on the 28th: a purchase on
+  // 30 Kasım is in the Aralık statement, so it's Aralık spending everywhere); other accounts use the app's period
+  for (const t of S.txs) { const k = periodKey(t.date, accPD(acc.get(t.accountId))); if (!byMonth.has(k)) byMonth.set(k, []); byMonth.get(k).push(t); }
   for (const l of byMonth.values()) l.sort(txSort);
   // what spending totals read (Özet, dağılım, kategori grafikleri, bütçe): every real transaction, provizyon and
   // future-dated ones included. Only the "Yaklaşan" rows (not transactions yet) stay out.
@@ -881,6 +883,7 @@ function cardCycle(a) {
    period is 21 Ekim – 20 Kasım, so a purchase on 25 Ekim shows under the statement it belongs to.
    statementDay 31 = month end = calendar month. Everywhere else the app's own period is used. */
 const cardPD = a => a?.type === 'card' && +a.statementDay && +a.statementDay < 31 ? +a.statementDay + 1 : null;
+const accPD = a => cardPD(a) || periodDay(); // the period start day an account's transactions are bucketed by
 const viewPD = () => (ui.tab === 'txs' && ui.accFilter && cardPD(D.acc.get(ui.accFilter))) || null;
 const viewRange = m => periodRange(m, viewPD() || periodDay());
 const viewCur = () => { const pd = viewPD(); return pd ? periodKey(todayStr(), pd) : curMonth(); };
@@ -930,22 +933,26 @@ function ruleLook(r) {
 }
 // things that will happen in period m but are not transactions yet: recurring occurrences, unpaid loan
 // installments, card statements due. They show in the list on their own date, marked as upcoming.
-function upcomingIn(m, range) {
-  const [a, b] = range || periodRange(m), t = todayStr(), out = [];
+// A card's items belong to the period of the statement they fall in, like its transactions (see derive), so outside
+// a card's own statement view the range is widened and each item is checked against its account's period.
+function upcomingIn(m) {
+  const card = !!viewPD(), [a0, b0] = viewRange(m), t = todayStr(), out = [];
+  const a = card ? a0 : addDays(a0, -31), b = card ? b0 : addDays(b0, 31);
+  const inP = (d, id) => card ? d >= a && d <= b : periodKey(d, accPD(D.acc.get(id))) === m;
   for (const r of S.rules || []) {
     if (!ruleActive(r)) continue;
     let d = r.nextDate, g = 0;
     while (d <= b && (!r.endDate || d <= r.endDate) && g++ < 400) {
-      if (d >= a) out.push({v:'rule', id:r.id, date:d, type:r.type, amount:r.amount, accountId:r.accountId, toAccountId:r.toAccountId, categoryId:r.categoryId, note:r.note, icon:r.icon, pending:d <= t});
+      if (inP(d, r.accountId)) out.push({v:'rule', id:r.id, date:d, type:r.type, amount:r.amount, accountId:r.accountId, toAccountId:r.toAccountId, categoryId:r.categoryId, note:r.note, icon:r.icon, pending:d <= t});
       d = nextOcc(r, d);
     }
   }
-  for (const l of S.loans || []) for (const r of loanState(l).rows) if (!r.paid && r.date >= a && r.date <= b)
+  for (const l of S.loans || []) for (const r of loanState(l).rows) if (!r.paid && inP(r.date, l.payFrom || l.accountId))
     out.push({v:'loan', id:l.id, date:r.date, type:'expense', amount:r.amount, accountId:l.payFrom || l.accountId, categoryId:linkCat('loan', 'expense'), note:`${l.name} · ${r.i + 1}/${l.count}. taksit`, icon:l.icon, late:r.date < t});
   for (const acc of S.accounts) {
     if (acc.type !== 'card' || acc.deleted) continue;
     const c = cardCycle(acc);
-    if (c && c.dueNow > 0.004 && c.due >= a && c.due <= b)
+    if (c && c.dueNow > 0.004 && inP(c.due, acc.parentId))
       out.push({v:'card', id:acc.id, date:c.due, type:'transfer', amount:c.dueNow, accountId:acc.parentId, toAccountId:acc.id, note:`${acc.name} ekstresi`, icon:acc.icon || '💳', late:c.due < t});
   }
   return out;
@@ -1500,11 +1507,11 @@ function renderTxList() {
   const q = ui.q.trim().toLocaleLowerCase('tr');
   let list;
   if (q) {
-    list = (ui.qAll ? S.txs : [...viewTxs(ui.month), ...upcomingIn(ui.month, viewRange(ui.month))]).filter(t => {
+    list = (ui.qAll ? S.txs : [...viewTxs(ui.month), ...upcomingIn(ui.month)]).filter(t => {
       const hay = [t.note, t.memo, catPath(t.categoryId), accName(t.accountId), t.toAccountId && accName(t.toAccountId), String(t.amount).replace('.', ',')].join(' ').toLocaleLowerCase('tr');
       return hay.includes(q);
     }).sort(txSort);
-  } else list = [...viewTxs(ui.month), ...upcomingIn(ui.month, viewRange(ui.month))].sort(txSort);
+  } else list = [...viewTxs(ui.month), ...upcomingIn(ui.month)].sort(txSort);
   if (ui.accFilter) list = list.filter(t => t.accountId === ui.accFilter || t.toAccountId === ui.accFilter);
   const provList = ui.accFilter && !q && !ui.catFilter && ui.noteFilter == null ? S.txs.filter(t => t.prov && t.accountId === ui.accFilter).sort(txSort) : [];
   const withProv = list; // sums count provizyon; the provizyon rows themselves are listed apart, above
@@ -1571,8 +1578,8 @@ function forecast(id, m) {
   const s = catSpent(id, m), day = daysBetween(periodRange(m)[0], todayStr()), fr = [];
   for (let i = 1; i <= 6; i++) {
     const p = shiftMonth(m, -i), full = catSpent(id, p); if (full < 0.01) continue;
-    const lim = addDays(periodRange(p)[0], day); let by = 0;
-    for (const t of D.stat.get(p) || []) if (t.type === 'expense' && t.date <= lim && (t.categoryId === id || D.cat.get(t.categoryId)?.parentId === id)) by += t.amount;
+    let by = 0; // "by this day" of each transaction's own period (a card's statement period starts on its own day)
+    for (const t of D.stat.get(p) || []) if (t.type === 'expense' && daysBetween(periodRange(p, accPD(D.acc.get(t.accountId)))[0], t.date) <= day && (t.categoryId === id || D.cat.get(t.categoryId)?.parentId === id)) by += t.amount;
     fr.push(Math.min(1, Math.max(0, by / full)));
   }
   if (!fr.length) return Math.max(s, s / prog);
